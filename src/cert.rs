@@ -146,9 +146,9 @@ fn verify_cert_chain(
         // PCK chains). Appending again would inflate path-length counts and
         // double-check the same signature, so skip if subject+SPKI match.
         let already_present = certs.last().is_some_and(|last| {
-            last.tbs_certificate.subject == root.tbs_certificate.subject
-                && last.tbs_certificate.subject_public_key_info
-                    == root.tbs_certificate.subject_public_key_info
+            last.tbs_certificate().subject() == root.tbs_certificate().subject()
+                && last.tbs_certificate().subject_public_key_info()
+                    == root.tbs_certificate().subject_public_key_info()
         });
         if !already_present {
             certs.push(root);
@@ -162,13 +162,13 @@ fn verify_cert_chain(
 
         // RFC 5280 §4.1.2.4 / §4.1.2.6: name chaining.
         let child_issuer = certs[c]
-            .tbs_certificate
-            .issuer
+            .tbs_certificate()
+            .issuer()
             .to_der()
             .map_err(|_| CertificateError::Parse)?;
         let parent_subject = parent
-            .tbs_certificate
-            .subject
+            .tbs_certificate()
+            .subject()
             .to_der()
             .map_err(|_| CertificateError::Parse)?;
         if child_issuer != parent_subject {
@@ -199,8 +199,8 @@ fn verify_cert_chain(
         }
 
         let key: VerifyingKey = parent
-            .tbs_certificate
-            .subject_public_key_info
+            .tbs_certificate()
+            .subject_public_key_info()
             .clone()
             .try_into()
             .map_err(|_| CertificateError::KeyVerification)?;
@@ -211,9 +211,8 @@ fn verify_cert_chain(
 }
 
 fn find_ext(cert: &Certificate, oid: ObjectIdentifier) -> Option<&[u8]> {
-    cert.tbs_certificate
-        .extensions
-        .as_ref()?
+    cert.tbs_certificate()
+        .extensions()?
         .iter()
         .find(|e| e.extn_id == oid)
         .map(|e| e.extn_value.as_bytes())
@@ -241,14 +240,14 @@ fn verify_certificate(
 ) -> Result<(), CertificateError> {
     // Check certificate validity period
     let not_before = cert
-        .tbs_certificate
-        .validity
+        .tbs_certificate()
+        .validity()
         .not_before
         .to_unix_duration()
         .as_secs();
     let not_after = cert
-        .tbs_certificate
-        .validity
+        .tbs_certificate()
+        .validity()
         .not_after
         .to_unix_duration()
         .as_secs();
@@ -262,11 +261,11 @@ fn verify_certificate(
 
     if let Some(c) = crl {
         let issuer = cert
-            .tbs_certificate
-            .issuer
+            .tbs_certificate()
+            .issuer()
             .to_der()
             .map_err(|_| CertificateError::Parse)?;
-        let serial = cert.tbs_certificate.serial_number.as_bytes().to_vec();
+        let serial = cert.tbs_certificate().serial_number().as_bytes().to_vec();
         let cert_id = RevokedCertId {
             issuer,
             serial_number: serial,
@@ -277,13 +276,13 @@ fn verify_certificate(
     }
 
     let verify_info = VerifyInfo::new(
-        cert.tbs_certificate
+        cert.tbs_certificate()
             .to_der()
             .map_err(|_| CertificateError::Parse)?
             .into(),
         Signature::new(
-            &cert.signature_algorithm,
-            cert.signature
+            cert.signature_algorithm(),
+            cert.signature()
                 .as_bytes()
                 .ok_or(CertificateError::BadSignature)?,
         ),
@@ -293,10 +292,10 @@ fn verify_certificate(
 }
 
 pub fn get_ext(cert: &Certificate, oid: ObjectIdentifier) -> Result<&[u8], CertificateError> {
-    if cert.tbs_certificate.extensions.is_none() {
+    if cert.tbs_certificate().extensions().is_none() {
         return Err(CertificateError::NoExtensions);
     }
-    if let Some(ext) = &cert.tbs_certificate.extensions {
+    if let Some(ext) = cert.tbs_certificate().extensions() {
         for e in ext {
             if e.extn_id == oid {
                 return Ok(e.extn_value.as_bytes());
@@ -407,21 +406,19 @@ pub fn verify_signature(
     data: &[u8],
     signature: &[u8],
 ) -> Result<(), CertificateError> {
-    let point = p256::EncodedPoint::from_bytes(
-        cert.tbs_certificate
-            .subject_public_key_info
+    let pck_verifying_key = p256::ecdsa::VerifyingKey::from_sec1_bytes(
+        cert.tbs_certificate()
+            .subject_public_key_info()
             .subject_public_key
             .as_bytes()
             .ok_or(CertificateError::BadSignature)?,
     )
     .map_err(|_| CertificateError::BadSignature)?;
-    let pck_verifying_key = p256::ecdsa::VerifyingKey::from_encoded_point(&point)
-        .map_err(|_| CertificateError::BadSignature)?;
 
     pck_verifying_key
         .verify(
             data,
-            &p256::ecdsa::Signature::from_bytes(signature.into())
+            &p256::ecdsa::Signature::from_slice(signature)
                 .map_err(|_| CertificateError::BadSignature)?,
         )
         .map_err(|_| CertificateError::BadSignature)?;
@@ -440,8 +437,8 @@ fn process_crl(
         .to_der()
         .map_err(|_| CertificateError::Parse)?;
     let sign_subject_der = sign_cert
-        .tbs_certificate
-        .subject
+        .tbs_certificate()
+        .subject()
         .to_der()
         .map_err(|_| CertificateError::Parse)?;
     if crl_issuer_der != sign_subject_der {
@@ -477,8 +474,8 @@ fn process_crl(
 }
 
 fn signing_key_from_cert(cert: &Certificate) -> Result<VerifyingKey, CertificateError> {
-    cert.tbs_certificate
-        .subject_public_key_info
+    cert.tbs_certificate()
+        .subject_public_key_info()
         .clone()
         .try_into()
         .map_err(|_| CertificateError::KeyVerification)
@@ -697,8 +694,8 @@ mod should {
         let now = NITRO_ATT_DOC_1_TIMESTAMP;
         let leaf = verify_cert_chain_der(&refs, Some(&nitro_root), None, now).unwrap();
         assert!(leaf
-            .tbs_certificate
-            .subject
+            .tbs_certificate()
+            .subject()
             .to_string()
             .contains("i-04fd167167daacf3b"));
     }
@@ -830,7 +827,7 @@ mod should {
         process_crl(&crl, &zonal_ca).expect("matching issuer/signer should be accepted");
 
         // Spoof the CRL's issuer field to claim the root's DN.
-        crl.tbs_cert_list.issuer = root.tbs_certificate.subject.clone();
+        crl.tbs_cert_list.issuer = root.tbs_certificate().subject().clone();
         assert!(matches!(
             process_crl(&crl, &zonal_ca),
             Err(CertificateError::CrlIssuerMismatch)

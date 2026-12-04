@@ -234,15 +234,13 @@ impl NitroAttestation {
         data: &[u8],
     ) -> Result<(), NitroVerificationError> {
         let pk_bytes = cert
-            .tbs_certificate
-            .subject_public_key_info
+            .tbs_certificate()
+            .subject_public_key_info()
             .subject_public_key
             .as_bytes()
             .ok_or(NitroVerificationError::InvalidPublicKey)?;
 
-        let point = p384::EncodedPoint::from_bytes(pk_bytes)
-            .map_err(|_| NitroVerificationError::InvalidPublicKey)?;
-        let verifying_key = p384::ecdsa::VerifyingKey::from_encoded_point(&point)
+        let verifying_key = p384::ecdsa::VerifyingKey::from_sec1_bytes(pk_bytes)
             .map_err(|_| NitroVerificationError::InvalidPublicKey)?;
 
         // COSE signatures use raw (R || S) format, not DER
@@ -422,7 +420,7 @@ mod should {
 
     mod policy {
         use super::*;
-        use crate::nitro::{NitroPolicy, NitroPolicyError, NITRO_PCR_COUNT, NITRO_PCR_SIZE};
+        use crate::nitro::{NitroPolicy, NitroPolicyError, NITRO_PCR_COUNT};
 
         /// Build a policy pinning every PCR and the user_data of an attestation.
         fn policy_of(att: &NitroAttestation) -> NitroPolicy {
