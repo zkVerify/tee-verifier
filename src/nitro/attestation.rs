@@ -585,7 +585,8 @@ mod should {
         fn verify_debug_mode_fails() {
             let data = load_file("assets/tests/nitro/attestation_doc.bin");
             let mut att = parse_attestation(&data).unwrap();
-            att.pcrs.insert(0, alloc::vec![0; 48]);
+            att.pcrs
+                .insert(0, alloc::vec![0; crate::nitro::NITRO_PCR_SIZE]);
 
             let now = att.timestamp / 1000;
             let result = att.verify(None, now);

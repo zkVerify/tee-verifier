@@ -442,22 +442,23 @@ impl QeCertificationData {
         let mut offset = 0;
 
         // The data is 17 concatenated ASN.1 sequences (16 TCB SVN + 1 PCE SVN)
-        // Each sequence contains an OID and an integer value
+        // Entry n has OID `oid.n` and an INTEGER value
         // Parse each sequence, advancing by the actual encoded length
 
         // TCB SVN values (first 16 sequences)
-        // A component above 127 is DER-encoded over two bytes
-        for t in tcb.iter_mut() {
-            let (value, seq_len) = crate::cert::parse_oid_value_pair(&data[offset..], &oid)?;
-            *t = u8::try_from(crate::cert::der_uint(value)?)
-                .map_err(|_| crate::cert::CertificateError::MalformedExtension)?;
+        for (i, t) in tcb.iter_mut().enumerate() {
+            let (svn, seq_len) =
+                crate::cert::parse_oid_value_pair::<u8>(&data[offset..], &oid, i as u8 + 1)?;
+            *t = svn;
             offset += seq_len;
         }
 
         // PCE SVN (17th sequence)
-        let (pce_buf, _) = crate::cert::parse_oid_value_pair(&data[offset..], &oid)?;
-        let pce = u16::try_from(crate::cert::der_uint(pce_buf)?)
-            .map_err(|_| crate::cert::CertificateError::MalformedExtension)?;
+        let (pce, _) = crate::cert::parse_oid_value_pair::<u16>(
+            &data[offset..],
+            &oid,
+            TCB_SVN_COUNT as u8 + 1,
+        )?;
         Ok((tcb, pce))
     }
 
@@ -853,6 +854,29 @@ mod should {
         let oid = spki::ObjectIdentifier::new(INTEL_TCB_OID).expect("valid OID");
         assert!(matches!(
             QeCertificationData::extract_tcb_info(&tcb_extension(components, 13), oid),
+            Err(crate::cert::CertificateError::MalformedExtension)
+        ));
+    }
+
+    #[test]
+    fn reject_malformed_tcb_entry() {
+        let oid = spki::ObjectIdentifier::new(INTEL_TCB_OID).expect("valid OID");
+        // First entry: SEQUENCE header, OID header, OID bytes, then the component index
+        let index_pos = 4 + TCB_OID_BYTES.len();
+        let tag_pos = index_pos + 1;
+
+        let mut ext = tcb_extension([0; TCB_SVN_COUNT], 13);
+        ext[index_pos] = 2;
+        assert!(matches!(
+            QeCertificationData::extract_tcb_info(&ext, oid),
+            Err(crate::cert::CertificateError::ExtensionNotFound)
+        ));
+
+        // OCTET STRING instead of INTEGER
+        let mut ext = tcb_extension([0; TCB_SVN_COUNT], 13);
+        ext[tag_pos] = 0x04;
+        assert!(matches!(
+            QeCertificationData::extract_tcb_info(&ext, oid),
             Err(crate::cert::CertificateError::MalformedExtension)
         ));
     }

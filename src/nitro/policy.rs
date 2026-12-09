@@ -18,9 +18,9 @@
 //! Layout (variable size, [`NITRO_POLICY_MIN_SIZE`]..=[`NITRO_POLICY_MAX_SIZE`] bytes):
 //! `version ‖ pcr_bitmap ‖ flags ‖ pcr0..pcr15 ‖ [user_data_len ‖ user_data]`.
 //! Each PCR is checked only if its bitmap bit is set, and its slot must be all zeros
-//! otherwise. `user_data`
-//! is checked only if its flag bit is set, and the trailing length-prefixed bytes are
-//! present only in that case, so every policy has exactly one encoding.
+//! otherwise. `user_data` is checked only if its flag bit is set, and the trailing
+//! length-prefixed bytes are present only in that case, so every policy has exactly one
+//! encoding.
 
 extern crate alloc;
 use alloc::vec::Vec;
