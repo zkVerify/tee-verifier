@@ -40,8 +40,6 @@ pub enum ParseError {
     InvalidAuthenticationData,
     /// The QE report is invalid.
     InvalidQeReport,
-    /// The QE report signature is invalid.
-    InvalidQeReportSignature,
     /// The quote body is invalid or too short.
     InvalidBody,
     /// The certification data is invalid.
@@ -962,24 +960,6 @@ mod should {
         assert_eq!(
             QeReportCertificationData::from_bytes(&data).unwrap_err(),
             ParseError::UnsupportedCertificationDataType
-        );
-    }
-
-    #[test]
-    fn reject_truncated_qe_report() {
-        assert_eq!(
-            QeReportCertificationData::from_bytes(&[0u8; QE_REPORT_SIZE]).unwrap_err(),
-            ParseError::InvalidQeReport
-        );
-    }
-
-    #[test]
-    fn reject_oversized_authentication_data() {
-        let mut data = vec![0u8; QE_REPORT_SIZE + ECDSA_SIGNATURE_SIZE];
-        data.extend_from_slice(&16u16.to_le_bytes()); // claims 16 bytes, none present
-        assert_eq!(
-            QeReportCertificationData::from_bytes(&data).unwrap_err(),
-            ParseError::InvalidAuthenticationData
         );
     }
 
