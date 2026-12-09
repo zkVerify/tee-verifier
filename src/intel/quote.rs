@@ -418,11 +418,11 @@ impl QeCertificationData {
                 .try_into()
                 .expect("length checked above"),
         );
-        if input.len() < CERT_DATA_HEADER_SIZE + (size as usize) {
-            return Err(ParseError::InvalidCertificationData);
-        }
-        let certification_data =
-            input[CERT_DATA_HEADER_SIZE..CERT_DATA_HEADER_SIZE + (size as usize)].to_vec();
+        let certification_data_end = CERT_DATA_HEADER_SIZE
+            .checked_add(size as usize)
+            .filter(|&end| end <= input.len())
+            .ok_or(ParseError::InvalidCertificationData)?;
+        let certification_data = input[CERT_DATA_HEADER_SIZE..certification_data_end].to_vec();
         if certification_data_type != expected_type {
             return Err(ParseError::UnsupportedCertificationDataType);
         }
@@ -622,10 +622,10 @@ impl QuoteV4 {
                 .expect("length checked above"),
         );
         let signature_data_start = signature_data_offset + SIGNATURE_DATA_LEN_SIZE;
-        let signature_data_end = signature_data_start + (quote_signature_data_len as usize);
-        if input.len() < signature_data_end {
-            return Err(ParseError::InvalidSignatureData);
-        }
+        let signature_data_end = signature_data_start
+            .checked_add(quote_signature_data_len as usize)
+            .filter(|&end| end <= input.len())
+            .ok_or(ParseError::InvalidSignatureData)?;
         let quote_signature_data: QuoteSignatureData =
             QuoteSignatureData::from_bytes(&input[signature_data_start..signature_data_end])?;
 
