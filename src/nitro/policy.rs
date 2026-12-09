@@ -17,8 +17,8 @@
 //!
 //! Layout (variable size, [`NITRO_POLICY_MIN_SIZE`]..=[`NITRO_POLICY_MAX_SIZE`] bytes):
 //! `version ‖ pcr_bitmap ‖ flags ‖ pcr0..pcr15 ‖ [user_data_len ‖ user_data]`.
-//! `pcr0` (the enclave image measurement) is always checked; each other PCR is checked
-//! only if its bitmap bit is set, and its slot must be all zeros otherwise. `user_data`
+//! Each PCR is checked only if its bitmap bit is set, and its slot must be all zeros
+//! otherwise. `user_data`
 //! is checked only if its flag bit is set, and the trailing length-prefixed bytes are
 //! present only in that case, so every policy has exactly one encoding.
 
@@ -78,7 +78,7 @@ pub enum NitroPolicyError {
 #[derive(Debug)]
 #[cfg_attr(test, derive(PartialEq))]
 pub struct NitroPolicy {
-    /// Expected PCR values, each pinned individually. PCR0 must always be pinned.
+    /// Expected PCR values, each pinned individually. `check_policy` requires PCR0 to be pinned.
     pub pcrs: [Option<[u8; NITRO_PCR_SIZE]>; NITRO_PCR_COUNT],
     /// Expected `user_data`, if pinned. An absent `user_data` in the attestation
     /// document is treated as empty bytes.
@@ -99,9 +99,6 @@ impl NitroPolicy {
                 .try_into()
                 .expect("slice is 2 bytes long; qed"),
         );
-        if bitmap & 1 == 0 {
-            return Err(NitroPolicyError::MissingPcr0);
-        }
         let flags = input[NITRO_POLICY_FLAGS_OFFSET];
         if flags & !NITRO_POLICY_FLAG_USER_DATA != 0 {
             return Err(NitroPolicyError::NonCanonicalPolicy);
@@ -146,7 +143,16 @@ impl NitroPolicy {
     }
 
     /// Serialize the policy to its canonical byte encoding.
-    pub fn to_bytes(&self) -> Vec<u8> {
+    ///
+    /// Fails if `user_data` exceeds [`NITRO_MAX_USER_DATA_SIZE`].
+    pub fn to_bytes(&self) -> Result<Vec<u8>, NitroPolicyError> {
+        if self
+            .user_data
+            .as_ref()
+            .is_some_and(|v| v.len() > NITRO_MAX_USER_DATA_SIZE)
+        {
+            return Err(NitroPolicyError::InvalidLength);
+        }
         let mut out = alloc::vec![0u8; NITRO_POLICY_MIN_SIZE];
         let mut bitmap = 0u16;
         out[NITRO_POLICY_VERSION_OFFSET] = NITRO_POLICY_VERSION_V1;
@@ -164,7 +170,7 @@ impl NitroPolicy {
             out.extend_from_slice(&(user_data.len() as u16).to_le_bytes());
             out.extend_from_slice(user_data);
         }
-        out
+        Ok(out)
     }
 }
 
@@ -194,8 +200,12 @@ mod should {
 
     #[test]
     fn round_trip() {
-        for policy in [full_policy(), minimal_policy()] {
-            let bytes = policy.to_bytes();
+        let empty_policy = NitroPolicy {
+            pcrs: [None; NITRO_PCR_COUNT],
+            user_data: None,
+        };
+        for policy in [full_policy(), minimal_policy(), empty_policy] {
+            let bytes = policy.to_bytes().unwrap();
             assert_eq!(NitroPolicy::from_bytes(&bytes).unwrap(), policy);
         }
     }
@@ -206,21 +216,21 @@ mod should {
             user_data: Some(Vec::new()),
             ..minimal_policy()
         };
-        let bytes = policy.to_bytes();
+        let bytes = policy.to_bytes().unwrap();
         assert_eq!(bytes.len(), NITRO_POLICY_MIN_SIZE + 2);
         assert_eq!(NitroPolicy::from_bytes(&bytes).unwrap(), policy);
     }
 
     #[test]
     fn reject_wrong_length() {
-        let bytes = minimal_policy().to_bytes();
+        let bytes = minimal_policy().to_bytes().unwrap();
         assert_eq!(
             NitroPolicy::from_bytes(&bytes[..NITRO_POLICY_MIN_SIZE - 1]).unwrap_err(),
             NitroPolicyError::InvalidLength
         );
 
         // With user_data pinned, the declared length must match exactly.
-        let mut bytes = full_policy().to_bytes();
+        let mut bytes = full_policy().to_bytes().unwrap();
         bytes.push(0);
         assert_eq!(
             NitroPolicy::from_bytes(&bytes).unwrap_err(),
@@ -228,19 +238,31 @@ mod should {
         );
 
         // Declared user_data length above the cap.
+        let mut bytes = minimal_policy().to_bytes().unwrap();
+        bytes[NITRO_POLICY_FLAGS_OFFSET] |= NITRO_POLICY_FLAG_USER_DATA;
+        bytes.extend_from_slice(&((NITRO_MAX_USER_DATA_SIZE + 1) as u16).to_le_bytes());
+        bytes.resize(bytes.len() + NITRO_MAX_USER_DATA_SIZE + 1, 0);
+        assert_eq!(
+            NitroPolicy::from_bytes(&bytes).unwrap_err(),
+            NitroPolicyError::InvalidLength
+        );
+    }
+
+    #[test]
+    fn reject_serializing_oversized_user_data() {
         let policy = NitroPolicy {
             user_data: Some(alloc::vec![0; NITRO_MAX_USER_DATA_SIZE + 1]),
             ..minimal_policy()
         };
         assert_eq!(
-            NitroPolicy::from_bytes(&policy.to_bytes()).unwrap_err(),
+            policy.to_bytes().unwrap_err(),
             NitroPolicyError::InvalidLength
         );
     }
 
     #[test]
     fn reject_unsupported_version() {
-        let mut bytes = minimal_policy().to_bytes();
+        let mut bytes = minimal_policy().to_bytes().unwrap();
         bytes[NITRO_POLICY_VERSION_OFFSET] = 2;
         assert_eq!(
             NitroPolicy::from_bytes(&bytes).unwrap_err(),
@@ -249,18 +271,8 @@ mod should {
     }
 
     #[test]
-    fn reject_unpinned_pcr0() {
-        let mut bytes = minimal_policy().to_bytes();
-        bytes[NITRO_POLICY_BITMAP_OFFSET] &= !1;
-        assert_eq!(
-            NitroPolicy::from_bytes(&bytes).unwrap_err(),
-            NitroPolicyError::MissingPcr0
-        );
-    }
-
-    #[test]
     fn reject_non_zero_unpinned_pcr() {
-        let mut bytes = minimal_policy().to_bytes();
+        let mut bytes = minimal_policy().to_bytes().unwrap();
         // PCR5 is not in the bitmap
         bytes[NITRO_POLICY_PCRS_OFFSET + 5 * NITRO_PCR_SIZE] = 1;
         assert_eq!(
@@ -271,7 +283,7 @@ mod should {
 
     #[test]
     fn reject_unknown_flag_bit() {
-        let mut bytes = minimal_policy().to_bytes();
+        let mut bytes = minimal_policy().to_bytes().unwrap();
         bytes[NITRO_POLICY_FLAGS_OFFSET] |= 1 << 1;
         assert_eq!(
             NitroPolicy::from_bytes(&bytes).unwrap_err(),
@@ -281,7 +293,7 @@ mod should {
 
     #[test]
     fn reject_trailing_bytes_without_user_data_flag() {
-        let mut bytes = minimal_policy().to_bytes();
+        let mut bytes = minimal_policy().to_bytes().unwrap();
         bytes.extend_from_slice(&[0, 0]);
         assert_eq!(
             NitroPolicy::from_bytes(&bytes).unwrap_err(),

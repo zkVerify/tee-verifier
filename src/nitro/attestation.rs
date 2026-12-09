@@ -155,13 +155,16 @@ pub fn parse_attestation(input: &[u8]) -> Result<NitroAttestation, NitroParseErr
 impl NitroAttestation {
     /// Check the attestation document against the expected values of a policy.
     ///
-    /// Every pinned PCR must be reported by the document with exactly the pinned
-    /// value; a pinned `user_data` must match exactly, with an absent `user_data`
-    /// treated as empty bytes.
+    /// PCR0 must be pinned. Every pinned PCR must be reported by the document with
+    /// exactly the pinned value; a pinned `user_data` must match exactly, with an
+    /// absent `user_data` treated as empty bytes.
     pub fn check_policy(
         &self,
         policy: &crate::nitro::NitroPolicy,
     ) -> Result<(), crate::nitro::NitroPolicyError> {
+        if policy.pcrs[0].is_none() {
+            return Err(crate::nitro::NitroPolicyError::MissingPcr0);
+        }
         let matches = policy.pcrs.iter().enumerate().all(|(i, pcr)| {
             pcr.is_none_or(|v| {
                 self.pcrs
@@ -456,7 +459,7 @@ mod should {
             let policy = policy_of(&att);
             assert_ok!(att.check_policy(&policy));
             // and through the canonical byte encoding
-            let parsed = NitroPolicy::from_bytes(&policy.to_bytes()).unwrap();
+            let parsed = NitroPolicy::from_bytes(&policy.to_bytes().unwrap()).unwrap();
             assert_ok!(att.check_policy(&parsed));
         }
 
@@ -507,6 +510,18 @@ mod should {
             assert_eq!(
                 att.check_policy(&policy).unwrap_err(),
                 NitroPolicyError::Mismatch
+            );
+        }
+
+        #[test]
+        fn reject_unpinned_pcr0() {
+            let data = load_file("assets/tests/nitro/attestation_doc.bin");
+            let att = parse_attestation(&data).unwrap();
+            let mut policy = policy_of(&att);
+            policy.pcrs[0] = None;
+            assert_eq!(
+                att.check_policy(&policy).unwrap_err(),
+                NitroPolicyError::MissingPcr0
             );
         }
 
