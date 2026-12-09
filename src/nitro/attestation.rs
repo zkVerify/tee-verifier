@@ -48,6 +48,8 @@ pub enum NitroVerificationError {
     InvalidPublicKey,
     /// The attestation document's digest algorithm is not "SHA384".
     UnsupportedDigest,
+    /// The enclave is running in debug mode.
+    DebugModeEnabled,
 }
 
 /// A parsed AWS Nitro Enclave attestation document.
@@ -188,6 +190,14 @@ impl NitroAttestation {
     ) -> Result<(), NitroVerificationError> {
         if self.digest != "SHA384" {
             return Err(NitroVerificationError::UnsupportedDigest);
+        }
+        // Debug-mode enclaves report an all-zero PCR0.
+        if self
+            .pcrs
+            .get(&0)
+            .is_some_and(|pcr0| pcr0.iter().all(|b| *b == 0))
+        {
+            return Err(NitroVerificationError::DebugModeEnabled);
         }
 
         // Build the certificate chain: cabundle (root → intermediates) + leaf
@@ -553,6 +563,20 @@ mod should {
             assert!(matches!(
                 result,
                 Err(NitroVerificationError::UnsupportedDigest)
+            ));
+        }
+
+        #[test]
+        fn verify_debug_mode_fails() {
+            let data = load_file("assets/tests/nitro/attestation_doc.bin");
+            let mut att = parse_attestation(&data).unwrap();
+            att.pcrs.insert(0, alloc::vec![0; 48]);
+
+            let now = att.timestamp / 1000;
+            let result = att.verify(None, now);
+            assert!(matches!(
+                result,
+                Err(NitroVerificationError::DebugModeEnabled)
             ));
         }
 
