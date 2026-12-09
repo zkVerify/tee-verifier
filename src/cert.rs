@@ -384,16 +384,11 @@ pub fn parse_oid_value_pair<'a>(
     Ok((val_obj.value(), seq_len))
 }
 
-/// Decode a non-negative DER `INTEGER`: big-endian, with a leading `0x00` sign pad.
+/// Decode a non-negative, minimally encoded DER `INTEGER`: big-endian, with a leading
+/// `0x00` sign pad only when the next byte has its high bit set.
 pub fn der_uint(bytes: &[u8]) -> Result<u64, CertificateError> {
-    let Some(first) = bytes.first() else {
-        return Err(CertificateError::MalformedExtension);
-    };
-    if first & 0x80 != 0 {
-        return Err(CertificateError::MalformedExtension);
-    }
     let magnitude = bytes.strip_prefix(&[0x00]).unwrap_or(bytes);
-    if magnitude.len() > 8 {
+    if matches!(bytes, [] | [0x80..=0xff, ..] | [0x00, 0x00..=0x7f, ..]) || magnitude.len() > 8 {
         return Err(CertificateError::MalformedExtension);
     }
     Ok(magnitude
@@ -555,7 +550,6 @@ mod should {
     #[case(&[0x01, 0x2c], 300)]
     #[case(&[0x00, 0xff, 0xff], 65535)]
     #[case(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], u64::MAX)]
-    #[case(&[0x00, 0x00, 0x05], 5)]
     fn decode_der_unsigned_integers(#[case] content: &[u8], #[case] expected: u64) {
         assert_eq!(der_uint(content).unwrap(), expected);
     }
@@ -565,7 +559,9 @@ mod should {
     #[case(&[0x80])]
     #[case(&[0xff])]
     #[case(&[0xff, 0x00])]
-    #[case(&[0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09])]
+    #[case(&[0x00, 0x05])]
+    #[case(&[0x00, 0x00, 0x05])]
+    #[case(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09])]
     fn reject_malformed_der_integers(#[case] content: &[u8]) {
         assert!(matches!(
             der_uint(content),
