@@ -142,6 +142,17 @@ pub const TCB_SVN_COUNT: usize = 16;
 pub const FMSPC_SIZE: usize = 6;
 
 // =============================================================================
+// TDX module identity
+// =============================================================================
+
+/// Index of the TDX module SVN in TEE_TCB_SVN
+pub const TEE_TCB_SVN_TDX_MODULE_SVN_INDEX: usize = 0;
+/// Index of the TDX module major version in TEE_TCB_SVN
+pub const TEE_TCB_SVN_TDX_MODULE_VERSION_INDEX: usize = 1;
+/// Prefix of a TDX module identity id, followed by the major version as two hex digits
+pub const TDX_MODULE_ID_PREFIX: &str = "TDX_";
+
+// =============================================================================
 // TD report policy (canonical pubs encoding)
 // =============================================================================
 

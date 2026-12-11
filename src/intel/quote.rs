@@ -27,7 +27,7 @@ use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use spki::ObjectIdentifier;
 
-use crate::intel::collaterals::{TcbInfo, TcbLevel, TcbStatus};
+use crate::intel::collaterals::{TcbInfo, TcbLevel, TcbStatus, TdxModuleIdentity};
 use crate::intel::constants::*;
 use crate::intel::policy::{PolicyError, TdReportPolicy};
 
@@ -85,6 +85,8 @@ pub enum VerificationError {
     BadSignature,
     /// The QE report data is invalid.
     InvalidQeReportData,
+    /// The TDX module identity does not match the TCB info.
+    TdxModuleMismatch,
 }
 
 #[derive(Debug)]
@@ -278,9 +280,9 @@ struct QuoteBodyV4 {
     /// Measurement of the TDX Module.
     _mrseam: [u8; BODY_MRSEAM_SIZE],
     /// Zero for the Intel® TDX Module.
-    _mrsignerseam: [u8; BODY_MRSIGNERSEAM_SIZE],
+    mrsignerseam: [u8; BODY_MRSIGNERSEAM_SIZE],
     /// Must be zero for TDX 1.0
-    _seamattributes: [u8; BODY_SEAMATTRIBUTES_SIZE],
+    seamattributes: [u8; BODY_SEAMATTRIBUTES_SIZE],
     /// TD Attributes
     tdattributes: [u8; BODY_TDATTRIBUTES_SIZE],
     /// XFAM (eXtended Features Available Mask) is
@@ -320,10 +322,10 @@ impl QuoteBodyV4 {
             _mrseam: input[BODY_MRSEAM_OFFSET..BODY_MRSIGNERSEAM_OFFSET]
                 .try_into()
                 .map_err(|_| ParseError::InvalidBody)?,
-            _mrsignerseam: input[BODY_MRSIGNERSEAM_OFFSET..BODY_SEAMATTRIBUTES_OFFSET]
+            mrsignerseam: input[BODY_MRSIGNERSEAM_OFFSET..BODY_SEAMATTRIBUTES_OFFSET]
                 .try_into()
                 .map_err(|_| ParseError::InvalidBody)?,
-            _seamattributes: input[BODY_SEAMATTRIBUTES_OFFSET..BODY_TDATTRIBUTES_OFFSET]
+            seamattributes: input[BODY_SEAMATTRIBUTES_OFFSET..BODY_TDATTRIBUTES_OFFSET]
                 .try_into()
                 .map_err(|_| ParseError::InvalidBody)?,
             tdattributes: input[BODY_TDATTRIBUTES_OFFSET..BODY_XFAM_OFFSET]
@@ -368,9 +370,9 @@ impl QuoteBodyV4 {
         output[BODY_TEE_TCB_SVN_OFFSET..BODY_MRSEAM_OFFSET].copy_from_slice(&self.tee_tcb_svn);
         output[BODY_MRSEAM_OFFSET..BODY_MRSIGNERSEAM_OFFSET].copy_from_slice(&self._mrseam);
         output[BODY_MRSIGNERSEAM_OFFSET..BODY_SEAMATTRIBUTES_OFFSET]
-            .copy_from_slice(&self._mrsignerseam);
+            .copy_from_slice(&self.mrsignerseam);
         output[BODY_SEAMATTRIBUTES_OFFSET..BODY_TDATTRIBUTES_OFFSET]
-            .copy_from_slice(&self._seamattributes);
+            .copy_from_slice(&self.seamattributes);
         output[BODY_TDATTRIBUTES_OFFSET..BODY_XFAM_OFFSET].copy_from_slice(&self.tdattributes);
         output[BODY_XFAM_OFFSET..BODY_MRTD_OFFSET].copy_from_slice(&self.xfam);
         output[BODY_MRTD_OFFSET..BODY_MRCONFIGID_OFFSET].copy_from_slice(&self.mrtd);
@@ -712,6 +714,68 @@ impl QuoteV4 {
         status
     }
 
+    fn tdx_module_matches(&self, mrsigner: &str, attributes: &str, attributes_mask: &str) -> bool {
+        let mut expected_mrsigner = [0u8; BODY_MRSIGNERSEAM_SIZE];
+        let mut expected_attributes = [0u8; BODY_SEAMATTRIBUTES_SIZE];
+        let mut mask = [0u8; BODY_SEAMATTRIBUTES_SIZE];
+        hex::decode_to_slice(mrsigner, &mut expected_mrsigner).is_ok()
+            && hex::decode_to_slice(attributes, &mut expected_attributes).is_ok()
+            && hex::decode_to_slice(attributes_mask, &mut mask).is_ok()
+            && self.body.mrsignerseam == expected_mrsigner
+            && self
+                .body
+                .seamattributes
+                .iter()
+                .zip(mask)
+                .map(|(a, m)| a & m)
+                .eq(expected_attributes)
+    }
+
+    fn tdx_module_identity(tcb: &TcbInfo, version: u8) -> Option<&TdxModuleIdentity> {
+        tcb.tdx_module_identities.iter().find(|identity| {
+            let mut id_version = [0u8; 1];
+            identity
+                .id
+                .strip_prefix(TDX_MODULE_ID_PREFIX)
+                .is_some_and(|v| hex::decode_to_slice(v, &mut id_version).is_ok())
+                && id_version[0] == version
+        })
+    }
+
+    fn check_tdx_module(&self, tcb: &TcbInfo) -> Result<(), VerificationError> {
+        let version = self.body.tee_tcb_svn[TEE_TCB_SVN_TDX_MODULE_VERSION_INDEX];
+        // Major version 0 is checked against tdxModule, its SVN with the platform TCB levels
+        let identity = match version {
+            0 => None,
+            _ => Self::tdx_module_identity(tcb, version),
+        };
+        let matches = match (version, identity) {
+            (0, _) => self.tdx_module_matches(
+                &tcb.tdx_module.mrsigner,
+                &tcb.tdx_module.attributes,
+                &tcb.tdx_module.attributes_mask,
+            ),
+            (_, Some(i)) => self.tdx_module_matches(&i.mrsigner, &i.attributes, &i.attributes_mask),
+            (_, None) => false,
+        };
+        if !matches {
+            return Err(VerificationError::TdxModuleMismatch);
+        }
+
+        if let Some(identity) = identity {
+            let svn = u16::from(self.body.tee_tcb_svn[TEE_TCB_SVN_TDX_MODULE_SVN_INDEX]);
+            let status = identity
+                .tcb_levels
+                .iter()
+                .find(|level| level.tcb.isv_svn.is_some_and(|s| s <= svn))
+                .map_or(TcbStatus::Revoked, |level| level.tcb_status.clone());
+            if status >= TcbStatus::Revoked {
+                return Err(VerificationError::BadTcbStatus(status));
+            }
+        }
+        Ok(())
+    }
+
     /// Verify the quote against the provided TCB info and CRL.
     pub fn verify(
         &self,
@@ -741,6 +805,7 @@ impl QuoteV4 {
         if tcb_status >= TcbStatus::Revoked {
             return Err(VerificationError::BadTcbStatus(tcb_status));
         }
+        self.check_tdx_module(tcb)?;
 
         self.extended_checks()?;
         Ok(())
@@ -754,7 +819,7 @@ pub fn parse_quote(input: &[u8]) -> Result<QuoteV4, ParseError> {
 
 #[cfg(test)]
 mod should {
-    use crate::intel::collaterals::parse_tcb_response;
+    use crate::intel::collaterals::{parse_tcb_response, TcbInfo, TcbStatus, TdxModuleIdentity};
     use crate::intel::constants::{
         CERT_DATA_TYPE_QE_REPORT, ECDSA_SIGNATURE_SIZE, QE_REPORT_SIZE, QUOTE_BODY_SIZE,
         QUOTE_HEADER_SIZE,
@@ -1039,6 +1104,84 @@ mod should {
         let mut policy = policy_of(&q);
         policy.rtmrs[2].as_mut().unwrap()[0] ^= 1;
         assert_eq!(q.check_policy(&policy).unwrap_err(), PolicyError::Mismatch);
+    }
+
+    fn quote_and_tcb_b0() -> (QuoteV4, TcbInfo) {
+        let q = parse_quote(&load_file("assets/tests/intel/quote_b0.dat")).unwrap();
+        let tcb = parse_tcb_response(&load_file("assets/tests/intel/tcb_info_b0.json"))
+            .unwrap()
+            .tcb_info;
+        (q, tcb)
+    }
+
+    fn tdx_01(tcb: &mut TcbInfo) -> &mut TdxModuleIdentity {
+        tcb.tdx_module_identities
+            .iter_mut()
+            .find(|i| i.id == "TDX_01")
+            .unwrap()
+    }
+
+    #[test]
+    fn accept_matching_tdx_module() {
+        let (q, tcb) = quote_and_tcb_b0();
+        assert_ok!(q.check_tdx_module(&tcb));
+    }
+
+    #[test]
+    fn reject_mismatched_tdx_module() {
+        let (q, mut tcb) = quote_and_tcb_b0();
+        tdx_01(&mut tcb).mrsigner.replace_range(..2, "01");
+        assert_eq!(
+            q.check_tdx_module(&tcb),
+            Err(VerificationError::TdxModuleMismatch)
+        );
+
+        let (q, mut tcb) = quote_and_tcb_b0();
+        tdx_01(&mut tcb).attributes = "0100000000000000".into();
+        assert_eq!(
+            q.check_tdx_module(&tcb),
+            Err(VerificationError::TdxModuleMismatch)
+        );
+
+        let (q, mut tcb) = quote_and_tcb_b0();
+        tcb.tdx_module_identities.retain(|i| i.id != "TDX_01");
+        assert_eq!(
+            q.check_tdx_module(&tcb),
+            Err(VerificationError::TdxModuleMismatch)
+        );
+    }
+
+    #[test]
+    fn ignore_seam_attributes_outside_mask() {
+        let (mut q, mut tcb) = quote_and_tcb_b0();
+        q.body.seamattributes[0] = 0x01;
+        tdx_01(&mut tcb).attributes_mask = "FEFFFFFFFFFFFFFF".into();
+        assert_ok!(q.check_tdx_module(&tcb));
+    }
+
+    #[test]
+    fn reject_unsupported_tdx_module_svn() {
+        let (mut q, tcb) = quote_and_tcb_b0();
+        // Lowest TDX_01 level is isvsvn 2
+        q.body.tee_tcb_svn[0] = 1;
+        assert_eq!(
+            q.check_tdx_module(&tcb),
+            Err(VerificationError::BadTcbStatus(TcbStatus::Revoked))
+        );
+    }
+
+    #[test]
+    fn check_tdx_module_v0_against_top_level_identity() {
+        let (mut q, mut tcb) = quote_and_tcb_b0();
+        q.body.tee_tcb_svn[1] = 0;
+        tcb.tdx_module_identities.clear();
+        assert_ok!(q.check_tdx_module(&tcb));
+
+        tcb.tdx_module.attributes = "0100000000000000".into();
+        assert_eq!(
+            q.check_tdx_module(&tcb),
+            Err(VerificationError::TdxModuleMismatch)
+        );
     }
 
     #[test]
