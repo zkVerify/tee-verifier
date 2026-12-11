@@ -79,8 +79,6 @@ pub enum VerificationError {
     DebugModeEnabled,
     /// The TCB status is not acceptable.
     BadTcbStatus(TcbStatus),
-    /// The PCE SVN status is not acceptable.
-    BadPceStatus,
     /// The signature is invalid.
     BadSignature,
     /// The QE report data is invalid.
@@ -508,13 +506,13 @@ impl QeCertificationData {
                     .map_err(|_| VerificationError::CannotExtractIntelExtensions)?;
                 let (cert_tcb, cert_pce) = Self::extract_tcb_info(cert_tcb, tcb_oid)
                     .map_err(|_| VerificationError::CannotExtractIntelExtensions)?;
-                let (tcb_status, pce_svn) =
-                    crate::intel::collaterals::compare_sgx_tcb_levels(&cert_tcb, &tcb.tcb_levels);
+                let tcb_status = crate::intel::collaterals::compare_sgx_tcb_levels(
+                    &cert_tcb,
+                    cert_pce,
+                    &tcb.tcb_levels,
+                );
                 if tcb_status >= TcbStatus::Revoked {
                     return Err(VerificationError::BadTcbStatus(tcb_status));
-                }
-                if cert_pce < pce_svn {
-                    return Err(VerificationError::BadPceStatus);
                 }
 
                 crate::cert::verify_signature(&cert, data, signature)

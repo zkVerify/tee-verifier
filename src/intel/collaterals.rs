@@ -228,9 +228,13 @@ pub fn compare_tcb_levels(quote_tcb: &TcbSvn, levels: &Vec<TcbLevel>) -> (TcbSta
     (TcbStatus::Revoked, 0)
 }
 
-/// Compare SGX TCB SVNs extracted from the PCK certificate against the
-/// sgxtcbcomponents in each TCB level of the collateral.
-pub fn compare_sgx_tcb_levels(cert_tcb: &TcbSvn, levels: &Vec<TcbLevel>) -> (TcbStatus, PceSvn) {
+/// Compare SGX TCB SVNs and PCESVN extracted from the PCK certificate against the
+/// sgxtcbcomponents and pcesvn in each TCB level of the collateral.
+pub fn compare_sgx_tcb_levels(
+    cert_tcb: &TcbSvn,
+    cert_pce: PceSvn,
+    levels: &Vec<TcbLevel>,
+) -> TcbStatus {
     for tcb_level in levels {
         let Some(coll_tcb) = tcb_level.tcb.sgx_components.as_ref() else {
             continue;
@@ -245,18 +249,20 @@ pub fn compare_sgx_tcb_levels(cert_tcb: &TcbSvn, levels: &Vec<TcbLevel>) -> (Tcb
             }
             t += 1;
         }
-        if t < cert_tcb.len() {
+        if t < cert_tcb.len() || tcb_level.tcb.pce_svn.unwrap_or(0) > cert_pce {
             continue;
         }
-        let pce = tcb_level.tcb.pce_svn.unwrap_or(0);
-        return (tcb_level.tcb_status.clone(), pce);
+        return tcb_level.tcb_status.clone();
     }
-    (TcbStatus::Revoked, 0)
+    TcbStatus::Revoked
 }
 
 #[cfg(test)]
 mod should {
-    use super::parse_tcb_response;
+    use super::{
+        compare_sgx_tcb_levels, parse_tcb_response, Tcb, TcbComponents, TcbLevel, TcbStatus,
+    };
+    use crate::intel::constants::TCB_SVN_COUNT;
     use assert_ok::assert_ok;
     use std::{fs::File, io::Read};
 
@@ -265,6 +271,44 @@ mod should {
         let mut buf = Vec::new();
         f.read_to_end(&mut buf).unwrap();
         buf
+    }
+
+    fn sgx_level(svn: u8, pce_svn: u16, tcb_status: TcbStatus) -> TcbLevel {
+        TcbLevel {
+            tcb: Tcb {
+                isv_svn: None,
+                sgx_components: Some(
+                    (0..TCB_SVN_COUNT)
+                        .map(|_| TcbComponents {
+                            svn,
+                            category: None,
+                            ttype: None,
+                        })
+                        .collect(),
+                ),
+                pce_svn: Some(pce_svn),
+                tdx_components: None,
+            },
+            tcb_date: String::new(),
+            tcb_status,
+            advisory_ids: None,
+        }
+    }
+
+    #[test]
+    fn fall_through_sgx_level_with_higher_pcesvn() {
+        let levels = vec![
+            sgx_level(5, 13, TcbStatus::UpToDate),
+            sgx_level(3, 11, TcbStatus::OutOfDate),
+        ];
+        assert_eq!(
+            compare_sgx_tcb_levels(&[5; TCB_SVN_COUNT], 11, &levels),
+            TcbStatus::OutOfDate
+        );
+        assert_eq!(
+            compare_sgx_tcb_levels(&[5; TCB_SVN_COUNT], 10, &levels),
+            TcbStatus::Revoked
+        );
     }
 
     #[test]
