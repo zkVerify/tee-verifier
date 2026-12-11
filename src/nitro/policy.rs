@@ -16,19 +16,18 @@
 //! Canonical byte encoding of the Nitro attestation values a verifier expects.
 //!
 //! Layout (variable size, [`NITRO_POLICY_MIN_SIZE`]..=[`NITRO_POLICY_MAX_SIZE`] bytes):
-//! `version ‖ pcr_bitmap ‖ flags ‖ pcr0..pcr15 ‖ [user_data_len ‖ user_data]`.
-//! Each PCR is checked only if its bitmap bit is set, and its slot must be all zeros
-//! otherwise. `user_data` is checked only if its flag bit is set, and the trailing
-//! length-prefixed bytes are present only in that case, so every policy has exactly one
-//! encoding.
+//! `version ‖ pcr_bitmap ‖ flags ‖ pinned pcrs ‖ [user_data_len ‖ user_data]`.
+//! Only the PCRs whose bitmap bit is set are encoded, in index order. `user_data` is
+//! checked only if its flag bit is set, and the trailing length-prefixed bytes are present
+//! only in that case, so every policy has exactly one encoding.
 
 extern crate alloc;
 use alloc::vec::Vec;
 
 /// Size in bytes of a PCR value (SHA-384 digest).
 pub const NITRO_PCR_SIZE: usize = 48;
-/// Number of PCR registers a Nitro attestation document reports.
-pub const NITRO_PCR_COUNT: usize = 16;
+/// Number of PCR registers of the Nitro Secure Module.
+pub const NITRO_PCR_COUNT: usize = 32;
 /// Maximum size in bytes of the pinned `user_data`.
 pub const NITRO_MAX_USER_DATA_SIZE: usize = 1024;
 
@@ -37,20 +36,22 @@ pub const NITRO_POLICY_VERSION_V1: u8 = 1;
 
 /// Offset of the version byte.
 pub const NITRO_POLICY_VERSION_OFFSET: usize = 0;
-/// Offset of the little-endian `u16` PCR bitmap.
+/// Offset of the little-endian `u32` PCR bitmap.
 pub const NITRO_POLICY_BITMAP_OFFSET: usize = NITRO_POLICY_VERSION_OFFSET + 1;
 /// Offset of the flags byte.
-pub const NITRO_POLICY_FLAGS_OFFSET: usize = NITRO_POLICY_BITMAP_OFFSET + 2;
-/// Offset of the first PCR slot.
+pub const NITRO_POLICY_FLAGS_OFFSET: usize = NITRO_POLICY_BITMAP_OFFSET + 4;
+/// Offset of the first pinned PCR.
 pub const NITRO_POLICY_PCRS_OFFSET: usize = NITRO_POLICY_FLAGS_OFFSET + 1;
-/// Offset of the little-endian `u16` `user_data` length (present only when pinned).
-pub const NITRO_POLICY_USER_DATA_LEN_OFFSET: usize =
-    NITRO_POLICY_PCRS_OFFSET + NITRO_PCR_COUNT * NITRO_PCR_SIZE;
+/// Size in bytes of the little-endian `u16` `user_data` length (present only when pinned).
+pub const NITRO_POLICY_USER_DATA_LEN_SIZE: usize = 2;
 
-/// Size in bytes of a policy that does not pin `user_data`.
-pub const NITRO_POLICY_MIN_SIZE: usize = NITRO_POLICY_USER_DATA_LEN_OFFSET;
+/// Size in bytes of a policy that pins no PCR and no `user_data`.
+pub const NITRO_POLICY_MIN_SIZE: usize = NITRO_POLICY_PCRS_OFFSET;
 /// Maximum size in bytes of a policy encoding.
-pub const NITRO_POLICY_MAX_SIZE: usize = NITRO_POLICY_MIN_SIZE + 2 + NITRO_MAX_USER_DATA_SIZE;
+pub const NITRO_POLICY_MAX_SIZE: usize = NITRO_POLICY_PCRS_OFFSET
+    + NITRO_PCR_COUNT * NITRO_PCR_SIZE
+    + NITRO_POLICY_USER_DATA_LEN_SIZE
+    + NITRO_MAX_USER_DATA_SIZE;
 
 /// Flags-byte bit marking `user_data` as pinned.
 pub const NITRO_POLICY_FLAG_USER_DATA: u8 = 1 << 0;
@@ -62,8 +63,7 @@ pub enum NitroPolicyError {
     InvalidLength,
     /// The policy version is not supported.
     UnsupportedPolicyVersion,
-    /// A field not marked in the bitmap/flags contains non-zero bytes, an unknown
-    /// flag bit is set, or the encoding carries unexpected trailing bytes.
+    /// An unknown flag bit is set, or the encoding carries unexpected trailing bytes.
     NonCanonicalPolicy,
     /// PCR0 (the enclave image measurement) is not pinned.
     MissingPcr0,
@@ -94,46 +94,47 @@ impl NitroPolicy {
         if input[NITRO_POLICY_VERSION_OFFSET] != NITRO_POLICY_VERSION_V1 {
             return Err(NitroPolicyError::UnsupportedPolicyVersion);
         }
-        let bitmap = u16::from_le_bytes(
+        let bitmap = u32::from_le_bytes(
             input[NITRO_POLICY_BITMAP_OFFSET..NITRO_POLICY_FLAGS_OFFSET]
                 .try_into()
-                .expect("slice is 2 bytes long; qed"),
+                .expect("slice is 4 bytes long; qed"),
         );
         let flags = input[NITRO_POLICY_FLAGS_OFFSET];
         if flags & !NITRO_POLICY_FLAG_USER_DATA != 0 {
             return Err(NitroPolicyError::NonCanonicalPolicy);
         }
 
+        let pcrs_end = NITRO_POLICY_PCRS_OFFSET + bitmap.count_ones() as usize * NITRO_PCR_SIZE;
+        if input.len() < pcrs_end {
+            return Err(NitroPolicyError::InvalidLength);
+        }
+        let mut slots = input[NITRO_POLICY_PCRS_OFFSET..pcrs_end]
+            .as_chunks::<NITRO_PCR_SIZE>()
+            .0
+            .iter();
         let mut pcrs = [None; NITRO_PCR_COUNT];
         for (i, pcr) in pcrs.iter_mut().enumerate() {
-            let offset = NITRO_POLICY_PCRS_OFFSET + i * NITRO_PCR_SIZE;
-            let slot: [u8; NITRO_PCR_SIZE] = input[offset..offset + NITRO_PCR_SIZE]
-                .try_into()
-                .expect("length checked above");
             if bitmap & (1 << i) != 0 {
-                *pcr = Some(slot);
-            } else if slot.iter().any(|b| *b != 0) {
-                return Err(NitroPolicyError::NonCanonicalPolicy);
+                *pcr = Some(*slots.next().expect("one slot per bitmap bit"));
             }
         }
 
         let user_data = if flags & NITRO_POLICY_FLAG_USER_DATA != 0 {
-            if input.len() < NITRO_POLICY_USER_DATA_LEN_OFFSET + 2 {
+            let user_data_offset = pcrs_end + NITRO_POLICY_USER_DATA_LEN_SIZE;
+            if input.len() < user_data_offset {
                 return Err(NitroPolicyError::InvalidLength);
             }
             let len = u16::from_le_bytes(
-                input[NITRO_POLICY_USER_DATA_LEN_OFFSET..NITRO_POLICY_USER_DATA_LEN_OFFSET + 2]
+                input[pcrs_end..user_data_offset]
                     .try_into()
                     .expect("slice is 2 bytes long; qed"),
             ) as usize;
-            if len > NITRO_MAX_USER_DATA_SIZE
-                || input.len() != NITRO_POLICY_USER_DATA_LEN_OFFSET + 2 + len
-            {
+            if len > NITRO_MAX_USER_DATA_SIZE || input.len() != user_data_offset + len {
                 return Err(NitroPolicyError::InvalidLength);
             }
-            Some(input[NITRO_POLICY_USER_DATA_LEN_OFFSET + 2..].to_vec())
+            Some(input[user_data_offset..].to_vec())
         } else {
-            if input.len() != NITRO_POLICY_MIN_SIZE {
+            if input.len() != pcrs_end {
                 return Err(NitroPolicyError::NonCanonicalPolicy);
             }
             None
@@ -153,14 +154,13 @@ impl NitroPolicy {
         {
             return Err(NitroPolicyError::InvalidLength);
         }
-        let mut out = alloc::vec![0u8; NITRO_POLICY_MIN_SIZE];
-        let mut bitmap = 0u16;
+        let mut out = alloc::vec![0u8; NITRO_POLICY_PCRS_OFFSET];
+        let mut bitmap = 0u32;
         out[NITRO_POLICY_VERSION_OFFSET] = NITRO_POLICY_VERSION_V1;
         for (i, pcr) in self.pcrs.iter().enumerate() {
             if let Some(v) = pcr {
                 bitmap |= 1 << i;
-                let offset = NITRO_POLICY_PCRS_OFFSET + i * NITRO_PCR_SIZE;
-                out[offset..offset + NITRO_PCR_SIZE].copy_from_slice(v);
+                out.extend_from_slice(v);
             }
         }
         out[NITRO_POLICY_BITMAP_OFFSET..NITRO_POLICY_FLAGS_OFFSET]
@@ -217,8 +217,37 @@ mod should {
             ..minimal_policy()
         };
         let bytes = policy.to_bytes().unwrap();
-        assert_eq!(bytes.len(), NITRO_POLICY_MIN_SIZE + 2);
+        assert_eq!(
+            bytes.len(),
+            NITRO_POLICY_PCRS_OFFSET + NITRO_PCR_SIZE + NITRO_POLICY_USER_DATA_LEN_SIZE
+        );
         assert_eq!(NitroPolicy::from_bytes(&bytes).unwrap(), policy);
+    }
+
+    #[test]
+    fn encode_only_pinned_pcrs() {
+        let mut policy = minimal_policy();
+        policy.pcrs[31] = Some([0x1f; NITRO_PCR_SIZE]);
+        let bytes = policy.to_bytes().unwrap();
+        assert_eq!(bytes.len(), NITRO_POLICY_PCRS_OFFSET + 2 * NITRO_PCR_SIZE);
+        assert_eq!(
+            bytes[NITRO_POLICY_BITMAP_OFFSET..NITRO_POLICY_FLAGS_OFFSET],
+            (1u32 | 1 << 31).to_le_bytes()
+        );
+        assert_eq!(
+            bytes[NITRO_POLICY_PCRS_OFFSET + NITRO_PCR_SIZE..],
+            [0x1f; NITRO_PCR_SIZE]
+        );
+        assert_eq!(NitroPolicy::from_bytes(&bytes).unwrap(), policy);
+    }
+
+    #[test]
+    fn max_size_policy() {
+        let policy = NitroPolicy {
+            user_data: Some(alloc::vec![0; NITRO_MAX_USER_DATA_SIZE]),
+            ..full_policy()
+        };
+        assert_eq!(policy.to_bytes().unwrap().len(), NITRO_POLICY_MAX_SIZE);
     }
 
     #[test]
@@ -226,6 +255,12 @@ mod should {
         let bytes = minimal_policy().to_bytes().unwrap();
         assert_eq!(
             NitroPolicy::from_bytes(&bytes[..NITRO_POLICY_MIN_SIZE - 1]).unwrap_err(),
+            NitroPolicyError::InvalidLength
+        );
+
+        // Fewer PCR bytes than the bitmap declares.
+        assert_eq!(
+            NitroPolicy::from_bytes(&bytes[..bytes.len() - 1]).unwrap_err(),
             NitroPolicyError::InvalidLength
         );
 
@@ -267,17 +302,6 @@ mod should {
         assert_eq!(
             NitroPolicy::from_bytes(&bytes).unwrap_err(),
             NitroPolicyError::UnsupportedPolicyVersion
-        );
-    }
-
-    #[test]
-    fn reject_non_zero_unpinned_pcr() {
-        let mut bytes = minimal_policy().to_bytes().unwrap();
-        // PCR5 is not in the bitmap
-        bytes[NITRO_POLICY_PCRS_OFFSET + 5 * NITRO_PCR_SIZE] = 1;
-        assert_eq!(
-            NitroPolicy::from_bytes(&bytes).unwrap_err(),
-            NitroPolicyError::NonCanonicalPolicy
         );
     }
 
