@@ -27,7 +27,7 @@ use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use spki::ObjectIdentifier;
 
-use crate::intel::collaterals::{TcbInfo, TcbLevel, TcbStatus, TdxModuleIdentity};
+use crate::intel::collaterals::{TcbInfo, TcbStatus, TdxModuleIdentity};
 use crate::intel::constants::*;
 use crate::intel::policy::{PolicyError, TdReportPolicy};
 
@@ -171,7 +171,6 @@ impl QuoteHeader {
 
 #[derive(Debug)]
 struct QeAuthenticationData {
-    _size: u16,
     data: Vec<u8>,
 }
 
@@ -185,12 +184,11 @@ impl QeAuthenticationData {
                 .try_into()
                 .expect("length checked above"),
         );
-        let end = AUTH_DATA_SIZE_FIELD + usize::from(size);
-        if input.len() < end {
-            return Err(ParseError::InvalidAuthenticationData);
-        }
-        let data = input[AUTH_DATA_SIZE_FIELD..end].to_vec();
-        Ok(QeAuthenticationData { _size: size, data })
+        let data = input
+            .get(AUTH_DATA_SIZE_FIELD..AUTH_DATA_SIZE_FIELD + usize::from(size))
+            .ok_or(ParseError::InvalidAuthenticationData)?
+            .to_vec();
+        Ok(QeAuthenticationData { data })
     }
 }
 
@@ -399,7 +397,6 @@ pub struct QuoteV4 {
 #[derive(Debug)]
 struct QeCertificationData {
     certification_data_type: u16,
-    _size: u32,
     certification_data: Vec<u8>,
 }
 
@@ -418,18 +415,17 @@ impl QeCertificationData {
                 .try_into()
                 .expect("length checked above"),
         );
-        let certification_data_end = CERT_DATA_HEADER_SIZE
-            .checked_add(size as usize)
-            .filter(|&end| end <= input.len())
-            .ok_or(ParseError::InvalidCertificationData)?;
-        let certification_data = input[CERT_DATA_HEADER_SIZE..certification_data_end].to_vec();
         if certification_data_type != expected_type {
             return Err(ParseError::UnsupportedCertificationDataType);
         }
+        let certification_data = CERT_DATA_HEADER_SIZE
+            .checked_add(size as usize)
+            .and_then(|end| input.get(CERT_DATA_HEADER_SIZE..end))
+            .ok_or(ParseError::InvalidCertificationData)?
+            .to_vec();
 
         Ok(QeCertificationData {
             certification_data_type,
-            _size: size,
             certification_data,
         })
     }
@@ -506,14 +502,11 @@ impl QeCertificationData {
                     .map_err(|_| VerificationError::CannotExtractIntelExtensions)?;
                 let (cert_tcb, cert_pce) = Self::extract_tcb_info(cert_tcb, tcb_oid)
                     .map_err(|_| VerificationError::CannotExtractIntelExtensions)?;
-                let tcb_status = crate::intel::collaterals::compare_sgx_tcb_levels(
+                ensure_tcb_status(crate::intel::collaterals::compare_sgx_tcb_levels(
                     &cert_tcb,
                     cert_pce,
                     &tcb.tcb_levels,
-                );
-                if tcb_status >= TcbStatus::Revoked {
-                    return Err(VerificationError::BadTcbStatus(tcb_status));
-                }
+                ))?;
 
                 crate::cert::verify_signature(&cert, data, signature)
                     .map_err(|_| VerificationError::BadSignature)?;
@@ -622,12 +615,11 @@ impl QuoteV4 {
                 .expect("length checked above"),
         );
         let signature_data_start = signature_data_offset + SIGNATURE_DATA_LEN_SIZE;
-        let signature_data_end = signature_data_start
+        let signature_data = signature_data_start
             .checked_add(quote_signature_data_len as usize)
-            .filter(|&end| end <= input.len())
+            .and_then(|end| input.get(signature_data_start..end))
             .ok_or(ParseError::InvalidSignatureData)?;
-        let quote_signature_data: QuoteSignatureData =
-            QuoteSignatureData::from_bytes(&input[signature_data_start..signature_data_end])?;
+        let quote_signature_data = QuoteSignatureData::from_bytes(signature_data)?;
 
         Ok(QuoteV4 {
             header,
@@ -706,12 +698,6 @@ impl QuoteV4 {
         Ok(())
     }
 
-    fn check_tcb_level(&self, levels: &Vec<TcbLevel>) -> TcbStatus {
-        let (status, _) =
-            crate::intel::collaterals::compare_tcb_levels(&self.body.tee_tcb_svn, levels);
-        status
-    }
-
     fn tdx_module_matches(&self, mrsigner: &str, attributes: &str, attributes_mask: &str) -> bool {
         let mut expected_mrsigner = [0u8; BODY_MRSIGNERSEAM_SIZE];
         let mut expected_attributes = [0u8; BODY_SEAMATTRIBUTES_SIZE];
@@ -747,14 +733,16 @@ impl QuoteV4 {
             0 => None,
             _ => Self::tdx_module_identity(tcb, version),
         };
-        let matches = match (version, identity) {
-            (0, _) => self.tdx_module_matches(
-                &tcb.tdx_module.mrsigner,
-                &tcb.tdx_module.attributes,
-                &tcb.tdx_module.attributes_mask,
-            ),
-            (_, Some(i)) => self.tdx_module_matches(&i.mrsigner, &i.attributes, &i.attributes_mask),
-            (_, None) => false,
+        let matches = match identity {
+            Some(i) => self.tdx_module_matches(&i.mrsigner, &i.attributes, &i.attributes_mask),
+            None => {
+                version == 0
+                    && self.tdx_module_matches(
+                        &tcb.tdx_module.mrsigner,
+                        &tcb.tdx_module.attributes,
+                        &tcb.tdx_module.attributes_mask,
+                    )
+            }
         };
         if !matches {
             return Err(VerificationError::TdxModuleMismatch);
@@ -762,14 +750,10 @@ impl QuoteV4 {
 
         if let Some(identity) = identity {
             let svn = u16::from(self.body.tee_tcb_svn[TEE_TCB_SVN_TDX_MODULE_SVN_INDEX]);
-            let status = identity
-                .tcb_levels
-                .iter()
-                .find(|level| level.tcb.isv_svn.is_some_and(|s| s <= svn))
-                .map_or(TcbStatus::Revoked, |level| level.tcb_status.clone());
-            if status >= TcbStatus::Revoked {
-                return Err(VerificationError::BadTcbStatus(status));
-            }
+            ensure_tcb_status(crate::intel::collaterals::compare_tdx_module_tcb_levels(
+                svn,
+                &identity.tcb_levels,
+            ))?;
         }
         Ok(())
     }
@@ -799,15 +783,22 @@ impl QuoteV4 {
         self.quote_signature_data
             .verify(&signed_data[..], tcb, crl, now)?;
 
-        let tcb_status = self.check_tcb_level(&tcb.tcb_levels);
-        if tcb_status >= TcbStatus::Revoked {
-            return Err(VerificationError::BadTcbStatus(tcb_status));
-        }
+        ensure_tcb_status(crate::intel::collaterals::compare_tcb_levels(
+            &self.body.tee_tcb_svn,
+            &tcb.tcb_levels,
+        ))?;
         self.check_tdx_module(tcb)?;
 
         self.extended_checks()?;
         Ok(())
     }
+}
+
+fn ensure_tcb_status(status: TcbStatus) -> Result<(), VerificationError> {
+    if status >= TcbStatus::Revoked {
+        return Err(VerificationError::BadTcbStatus(status));
+    }
+    Ok(())
 }
 
 /// Parse a quote from raw bytes.
@@ -822,7 +813,10 @@ mod should {
         CERT_DATA_TYPE_QE_REPORT, ECDSA_SIGNATURE_SIZE, QE_REPORT_SIZE, QUOTE_BODY_SIZE,
         QUOTE_HEADER_SIZE,
     };
-    use crate::intel::constants::{INTEL_TCB_OID, TCB_SVN_COUNT};
+    use crate::intel::constants::{
+        HEADER_TEE_TYPE_OFFSET, HEADER_VERSION_OFFSET, INTEL_TCB_OID, RTMR_COUNT, TCB_SVN_COUNT,
+        TEE_TCB_SVN_TDX_MODULE_SVN_INDEX, TEE_TCB_SVN_TDX_MODULE_VERSION_INDEX,
+    };
     use crate::intel::policy::{PolicyError, TdReportPolicy};
     use crate::intel::quote::{
         parse_quote, ParseError, PceSvn, QeCertificationData, QeReportCertificationData, QuoteV4,
@@ -1021,7 +1015,7 @@ mod should {
     #[test]
     fn reject_unsupported_version() {
         let mut buf = load_file("assets/tests/intel/quote_b0.dat");
-        buf[0] = 5;
+        buf[HEADER_VERSION_OFFSET] = 5;
         assert_eq!(
             parse_quote(&buf).unwrap_err(),
             ParseError::UnsupportedQuoteVersion
@@ -1031,7 +1025,7 @@ mod should {
     #[test]
     fn reject_unsupported_tee_type() {
         let mut buf = load_file("assets/tests/intel/quote_b0.dat");
-        buf[4] = 0x00; // SGX
+        buf[HEADER_TEE_TYPE_OFFSET] = 0x00; // SGX
         assert_eq!(
             parse_quote(&buf).unwrap_err(),
             ParseError::UnsupportedTeeType
@@ -1082,7 +1076,7 @@ mod should {
         policy.mrconfigid = None;
         policy.mrowner = None;
         policy.mrownerconfig = None;
-        policy.rtmrs = [None; 4];
+        policy.rtmrs = [None; RTMR_COUNT];
         assert_ok!(q.check_policy(&policy));
     }
 
@@ -1161,7 +1155,7 @@ mod should {
     fn reject_unsupported_tdx_module_svn() {
         let (mut q, tcb) = quote_and_tcb_b0();
         // Lowest TDX_01 level is isvsvn 2
-        q.body.tee_tcb_svn[0] = 1;
+        q.body.tee_tcb_svn[TEE_TCB_SVN_TDX_MODULE_SVN_INDEX] = 1;
         assert_eq!(
             q.check_tdx_module(&tcb),
             Err(VerificationError::BadTcbStatus(TcbStatus::Revoked))
@@ -1171,7 +1165,7 @@ mod should {
     #[test]
     fn check_tdx_module_v0_against_top_level_identity() {
         let (mut q, mut tcb) = quote_and_tcb_b0();
-        q.body.tee_tcb_svn[1] = 0;
+        q.body.tee_tcb_svn[TEE_TCB_SVN_TDX_MODULE_VERSION_INDEX] = 0;
         tcb.tdx_module_identities.clear();
         assert_ok!(q.check_tdx_module(&tcb));
 

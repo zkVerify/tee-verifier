@@ -22,6 +22,8 @@ use coset::{CborSerializable, CoseSign1, TaggedCborSerializable};
 use p384::ecdsa::signature::Verifier;
 use x509_verify::x509_cert::Certificate;
 
+use crate::nitro::{NitroPolicy, NitroPolicyError};
+
 /// Errors that can occur when parsing a Nitro attestation document.
 #[derive(Debug)]
 pub enum NitroParseError {
@@ -158,12 +160,9 @@ impl NitroAttestation {
     /// PCR0 must be pinned. Every pinned PCR must be reported by the document with
     /// exactly the pinned value; a pinned `user_data` must match exactly, with an
     /// absent `user_data` treated as empty bytes.
-    pub fn check_policy(
-        &self,
-        policy: &crate::nitro::NitroPolicy,
-    ) -> Result<(), crate::nitro::NitroPolicyError> {
+    pub fn check_policy(&self, policy: &NitroPolicy) -> Result<(), NitroPolicyError> {
         if policy.pcrs[0].is_none() {
-            return Err(crate::nitro::NitroPolicyError::MissingPcr0);
+            return Err(NitroPolicyError::MissingPcr0);
         }
         let matches = policy.pcrs.iter().enumerate().all(|(i, pcr)| {
             pcr.is_none_or(|v| {
@@ -178,7 +177,7 @@ impl NitroAttestation {
         if matches {
             Ok(())
         } else {
-            Err(crate::nitro::NitroPolicyError::Mismatch)
+            Err(NitroPolicyError::Mismatch)
         }
     }
 
@@ -433,7 +432,7 @@ mod should {
 
     mod policy {
         use super::*;
-        use crate::nitro::{NitroPolicy, NitroPolicyError, NITRO_PCR_COUNT, NITRO_PCR_SIZE};
+        use crate::nitro::{NITRO_PCR_COUNT, NITRO_PCR_SIZE};
 
         /// Build a policy pinning every reported PCR and the user_data of an attestation.
         fn policy_of(att: &NitroAttestation) -> NitroPolicy {

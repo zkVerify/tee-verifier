@@ -16,7 +16,10 @@
 extern crate alloc;
 use alloc::vec::Vec;
 
-use asn1_der::typed::{DerDecodable, Sequence};
+use asn1_der::{
+    typed::{DerDecodable, Sequence},
+    DerObject,
+};
 use p256::ecdsa::signature::Verifier;
 use spki::ObjectIdentifier;
 use x509_verify::{
@@ -310,39 +313,9 @@ pub fn parse_oid_value_pair<'a, T: DerDecodable<'a>>(
     oid: &ObjectIdentifier,
     index: u8,
 ) -> Result<(T, usize), CertificateError> {
-    // Calculate the DER-encoded length from the header
-    // Tag (1 byte) + Length field (variable) + Content
-    if data.len() < 2 {
-        return Err(CertificateError::ExtensionNotFound);
-    }
-
-    let (content_len, header_len) = if data[1] < 128 {
-        // Short form: length byte directly encodes the length
-        (data[1] as usize, 2)
-    } else {
-        // Long form: data[1] & 0x7F is the number of length bytes
-        let num_len_bytes = (data[1] & 0x7F) as usize;
-        if num_len_bytes == 0
-            || num_len_bytes > core::mem::size_of::<usize>()
-            || data.len() < 2 + num_len_bytes
-        {
-            return Err(CertificateError::ExtensionNotFound);
-        }
-        let mut len: usize = 0;
-        for i in 0..num_len_bytes {
-            len = (len << 8) | (data[2 + i] as usize);
-        }
-        (len, 2 + num_len_bytes)
-    };
-
-    if content_len > data.len() - header_len {
-        return Err(CertificateError::ExtensionNotFound);
-    }
-    let seq_len = header_len + content_len;
-
-    // Now decode just this sequence
-    let seq =
-        Sequence::decode(&data[..seq_len]).map_err(|_| CertificateError::ExtensionNotFound)?;
+    let obj = DerObject::decode(data).map_err(|_| CertificateError::ExtensionNotFound)?;
+    let seq_len = obj.raw().len();
+    let seq = Sequence::load(obj).map_err(|_| CertificateError::ExtensionNotFound)?;
 
     if seq.len() != 2 {
         return Err(CertificateError::ExtensionNotFound);
