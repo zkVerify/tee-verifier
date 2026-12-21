@@ -18,8 +18,8 @@ hex-literal = { version = "0.4.1", default-features = false }
 sha2 = { version = "0.11.3", default-features = false }
 serde = { version = "1.0.228", default-features = false, features = ["derive", "alloc"] }
 serde-json-core = { version = "0.7.0", default-features = false, features = ["heapless"] }
-p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "alloc"] }
-p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "alloc"] }
+p256 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
+p384 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
 pem = { version = "3.0.6", default-features = false }
 ciborium = { version = "0.2.2", default-features = false }
 coset = { version = "0.4.1", default-features = false }
@@ -27,10 +27,7 @@ spki = { version = "0.8.1", default-features = false }
 x509-verify = { version = "0.4.10", default-features = false, features = [
   "x509",
   "p256",
-  "k256",
-  "ed25519",
   "p384",
-  "p521",
   "sha2",
 ] }
 
