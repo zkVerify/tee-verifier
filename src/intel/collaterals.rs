@@ -19,7 +19,9 @@ use alloc::vec::Vec;
 
 use serde::{Deserialize, Serialize};
 
-use crate::intel::constants::{ECDSA_SIGNATURE_SIZE, MAX_COLLATERAL_SIZE};
+use crate::intel::constants::{
+    ECDSA_SIGNATURE_SIZE, MAX_COLLATERAL_SIZE, TEE_TCB_SVN_TDX_MODULE_VERSION_INDEX,
+};
 use crate::intel::quote::{PceSvn, TcbSvn};
 
 /// Errors that can occur during collateral verification.
@@ -196,67 +198,56 @@ pub fn parse_tcb_response(input: &[u8]) -> Result<TcbResponse, CollateralError> 
     Ok(tcb_response)
 }
 
-pub fn compare_tcb_levels(quote_tcb: &TcbSvn, levels: &Vec<TcbLevel>) -> (TcbStatus, PceSvn) {
-    // Compare SVNs in TEE TCB SVN array retrieved from TD Report in Quote (from index 0 to 15 if TEE TCB SVN at index 1 is set to 0, or from index 2 to 15 otherwise) with the corresponding values of SVNs in tdxtcbcomponents array of TCB Level. If all TEE TCB SVNs in the TD Report are greater or equal to the corresponding values in TCB Level, read tcbStatus assigned to this TCB level. Otherwise, move to the next item on TCB Levels list.
-    for tcb_level in levels {
-        if tcb_level.tcb.tdx_components.is_none() {
-            continue;
-        }
-        let coll_tcb = &tcb_level
-            .tcb
-            .tdx_components
-            .as_ref()
-            .expect("tdx_components checked for Some above");
-        if quote_tcb.len() != coll_tcb.len() {
-            continue;
-        }
-        let mut t = match quote_tcb[1] {
-            0 => 0,
-            _ => 2, // as per documentation
-        };
-        while t < quote_tcb.len() {
-            if coll_tcb[t] > quote_tcb[t] {
-                break;
-            }
-            t += 1;
-        }
-        if t < quote_tcb.len() {
-            continue;
-        }
-        return (tcb_level.tcb_status.clone(), 0);
-    }
-    (TcbStatus::Revoked, 0)
+fn components_within(coll_tcb: &[TcbComponents], svns: &TcbSvn, start: usize) -> bool {
+    coll_tcb.len() == svns.len() && coll_tcb.iter().zip(svns).skip(start).all(|(c, s)| *c <= *s)
 }
 
-/// Compare SGX TCB SVNs extracted from the PCK certificate against the
-/// sgxtcbcomponents in each TCB level of the collateral.
-pub fn compare_sgx_tcb_levels(cert_tcb: &TcbSvn, levels: &Vec<TcbLevel>) -> (TcbStatus, PceSvn) {
-    for tcb_level in levels {
-        let Some(coll_tcb) = tcb_level.tcb.sgx_components.as_ref() else {
-            continue;
-        };
-        if cert_tcb.len() != coll_tcb.len() {
-            continue;
-        }
-        let mut t = 0;
-        while t < cert_tcb.len() {
-            if coll_tcb[t] > cert_tcb[t] {
-                break;
-            }
-            t += 1;
-        }
-        if t < cert_tcb.len() {
-            continue;
-        }
-        let pce = tcb_level.tcb.pce_svn.unwrap_or(0);
-        return (tcb_level.tcb_status.clone(), pce);
-    }
-    (TcbStatus::Revoked, 0)
+fn first_status(levels: &[TcbLevel], matches: impl Fn(&Tcb) -> bool) -> TcbStatus {
+    levels
+        .iter()
+        .find(|level| matches(&level.tcb))
+        .map_or(TcbStatus::Revoked, |level| level.tcb_status.clone())
+}
+
+pub fn compare_tcb_levels(quote_tcb: &TcbSvn, levels: &[TcbLevel]) -> TcbStatus {
+    // Compare SVNs in TEE TCB SVN array retrieved from TD Report in Quote (from index 0 to 15 if TEE TCB SVN at index 1 is set to 0, or from index 2 to 15 otherwise) with the corresponding values of SVNs in tdxtcbcomponents array of TCB Level. If all TEE TCB SVNs in the TD Report are greater or equal to the corresponding values in TCB Level, read tcbStatus assigned to this TCB level. Otherwise, move to the next item on TCB Levels list.
+    let start = match quote_tcb[TEE_TCB_SVN_TDX_MODULE_VERSION_INDEX] {
+        0 => 0,
+        _ => 2, // as per documentation
+    };
+    first_status(levels, |tcb| {
+        tcb.tdx_components
+            .as_ref()
+            .is_some_and(|c| components_within(c, quote_tcb, start))
+    })
+}
+
+/// Compare SGX TCB SVNs and PCESVN extracted from the PCK certificate against the
+/// sgxtcbcomponents and pcesvn in each TCB level of the collateral.
+pub fn compare_sgx_tcb_levels(
+    cert_tcb: &TcbSvn,
+    cert_pce: PceSvn,
+    levels: &[TcbLevel],
+) -> TcbStatus {
+    first_status(levels, |tcb| {
+        tcb.sgx_components
+            .as_ref()
+            .is_some_and(|c| components_within(c, cert_tcb, 0))
+            && tcb.pce_svn.unwrap_or(0) <= cert_pce
+    })
+}
+
+/// Compare the TDX module SVN against the isvsvn in each TCB level of its identity.
+pub fn compare_tdx_module_tcb_levels(svn: u16, levels: &[TcbLevel]) -> TcbStatus {
+    first_status(levels, |tcb| tcb.isv_svn.is_some_and(|s| s <= svn))
 }
 
 #[cfg(test)]
 mod should {
-    use super::parse_tcb_response;
+    use super::{
+        compare_sgx_tcb_levels, parse_tcb_response, Tcb, TcbComponents, TcbLevel, TcbStatus,
+    };
+    use crate::intel::constants::TCB_SVN_COUNT;
     use assert_ok::assert_ok;
     use std::{fs::File, io::Read};
 
@@ -265,6 +256,44 @@ mod should {
         let mut buf = Vec::new();
         f.read_to_end(&mut buf).unwrap();
         buf
+    }
+
+    fn sgx_level(svn: u8, pce_svn: u16, tcb_status: TcbStatus) -> TcbLevel {
+        TcbLevel {
+            tcb: Tcb {
+                isv_svn: None,
+                sgx_components: Some(
+                    (0..TCB_SVN_COUNT)
+                        .map(|_| TcbComponents {
+                            svn,
+                            category: None,
+                            ttype: None,
+                        })
+                        .collect(),
+                ),
+                pce_svn: Some(pce_svn),
+                tdx_components: None,
+            },
+            tcb_date: String::new(),
+            tcb_status,
+            advisory_ids: None,
+        }
+    }
+
+    #[test]
+    fn fall_through_sgx_level_with_higher_pcesvn() {
+        let levels = vec![
+            sgx_level(5, 13, TcbStatus::UpToDate),
+            sgx_level(3, 11, TcbStatus::OutOfDate),
+        ];
+        assert_eq!(
+            compare_sgx_tcb_levels(&[5; TCB_SVN_COUNT], 11, &levels),
+            TcbStatus::OutOfDate
+        );
+        assert_eq!(
+            compare_sgx_tcb_levels(&[5; TCB_SVN_COUNT], 10, &levels),
+            TcbStatus::Revoked
+        );
     }
 
     #[test]

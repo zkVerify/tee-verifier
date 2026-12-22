@@ -22,6 +22,8 @@ use coset::{CborSerializable, CoseSign1, TaggedCborSerializable};
 use p384::ecdsa::signature::Verifier;
 use x509_verify::x509_cert::Certificate;
 
+use crate::nitro::{NitroPolicy, NitroPolicyError};
+
 /// Errors that can occur when parsing a Nitro attestation document.
 #[derive(Debug)]
 pub enum NitroParseError {
@@ -48,6 +50,8 @@ pub enum NitroVerificationError {
     InvalidPublicKey,
     /// The attestation document's digest algorithm is not "SHA384".
     UnsupportedDigest,
+    /// The enclave is running in debug mode.
+    DebugModeEnabled,
 }
 
 /// A parsed AWS Nitro Enclave attestation document.
@@ -151,6 +155,32 @@ pub fn parse_attestation(input: &[u8]) -> Result<NitroAttestation, NitroParseErr
 }
 
 impl NitroAttestation {
+    /// Check the attestation document against the expected values of a policy.
+    ///
+    /// PCR0 must be pinned. Every pinned PCR must be reported by the document with
+    /// exactly the pinned value; a pinned `user_data` must match exactly, with an
+    /// absent `user_data` treated as empty bytes.
+    pub fn check_policy(&self, policy: &NitroPolicy) -> Result<(), NitroPolicyError> {
+        if policy.pcrs[0].is_none() {
+            return Err(NitroPolicyError::MissingPcr0);
+        }
+        let matches = policy.pcrs.iter().enumerate().all(|(i, pcr)| {
+            pcr.is_none_or(|v| {
+                self.pcrs
+                    .get(&(i as u32))
+                    .is_some_and(|reported| reported[..] == v[..])
+            })
+        }) && policy
+            .user_data
+            .as_ref()
+            .is_none_or(|v| self.user_data.as_deref().unwrap_or(&[]) == v.as_slice());
+        if matches {
+            Ok(())
+        } else {
+            Err(NitroPolicyError::Mismatch)
+        }
+    }
+
     /// Verify the attestation document against the embedded AWS Nitro root CA.
     ///
     /// `crl` is an optional certificate revocation list to check against.
@@ -162,6 +192,14 @@ impl NitroAttestation {
     ) -> Result<(), NitroVerificationError> {
         if self.digest != "SHA384" {
             return Err(NitroVerificationError::UnsupportedDigest);
+        }
+        // Debug-mode enclaves report an all-zero PCR0.
+        if self
+            .pcrs
+            .get(&0)
+            .is_some_and(|pcr0| pcr0.iter().all(|b| *b == 0))
+        {
+            return Err(NitroVerificationError::DebugModeEnabled);
         }
 
         // Build the certificate chain: cabundle (root → intermediates) + leaf
@@ -208,15 +246,13 @@ impl NitroAttestation {
         data: &[u8],
     ) -> Result<(), NitroVerificationError> {
         let pk_bytes = cert
-            .tbs_certificate
-            .subject_public_key_info
+            .tbs_certificate()
+            .subject_public_key_info()
             .subject_public_key
             .as_bytes()
             .ok_or(NitroVerificationError::InvalidPublicKey)?;
 
-        let point = p384::EncodedPoint::from_bytes(pk_bytes)
-            .map_err(|_| NitroVerificationError::InvalidPublicKey)?;
-        let verifying_key = p384::ecdsa::VerifyingKey::from_encoded_point(&point)
+        let verifying_key = p384::ecdsa::VerifyingKey::from_sec1_bytes(pk_bytes)
             .map_err(|_| NitroVerificationError::InvalidPublicKey)?;
 
         // COSE signatures use raw (R || S) format, not DER
@@ -394,6 +430,133 @@ mod should {
         }
     }
 
+    mod policy {
+        use super::*;
+        use crate::nitro::{NITRO_PCR_COUNT, NITRO_PCR_SIZE};
+
+        /// Build a policy pinning every reported PCR and the user_data of an attestation.
+        fn policy_of(att: &NitroAttestation) -> NitroPolicy {
+            let mut pcrs = [None; NITRO_PCR_COUNT];
+            for (i, pcr) in pcrs.iter_mut().enumerate() {
+                *pcr = att.pcrs.get(&(i as u32)).map(|v| {
+                    v.as_slice()
+                        .try_into()
+                        .expect("test PCRs are SHA-384 digests")
+                });
+            }
+            NitroPolicy {
+                pcrs,
+                user_data: Some(att.user_data.clone().unwrap_or_default()),
+            }
+        }
+
+        #[test]
+        fn accept_matching_full_policy() {
+            let data = load_file("assets/tests/nitro/attestation_doc.bin");
+            let att = parse_attestation(&data).unwrap();
+            let policy = policy_of(&att);
+            assert_ok!(att.check_policy(&policy));
+            // and through the canonical byte encoding
+            let parsed = NitroPolicy::from_bytes(&policy.to_bytes().unwrap()).unwrap();
+            assert_ok!(att.check_policy(&parsed));
+        }
+
+        #[test]
+        fn accept_matching_minimal_policy() {
+            let data = load_file("assets/tests/nitro/attestation_doc.bin");
+            let att = parse_attestation(&data).unwrap();
+            let mut policy = policy_of(&att);
+            for pcr in policy.pcrs.iter_mut().skip(1) {
+                *pcr = None;
+            }
+            policy.user_data = None;
+            assert_ok!(att.check_policy(&policy));
+        }
+
+        #[test]
+        fn reject_mismatched_pcr() {
+            let data = load_file("assets/tests/nitro/attestation_doc.bin");
+            let att = parse_attestation(&data).unwrap();
+            let mut policy = policy_of(&att);
+            policy.pcrs[0].as_mut().expect("pcr0 is pinned")[0] ^= 1;
+            assert_eq!(
+                att.check_policy(&policy).unwrap_err(),
+                NitroPolicyError::Mismatch
+            );
+        }
+
+        #[test]
+        fn reject_mismatched_user_data() {
+            let data = load_file("assets/tests/nitro/attestation_doc.bin");
+            let att = parse_attestation(&data).unwrap();
+            assert!(att.user_data.is_some());
+
+            let mut policy = policy_of(&att);
+            policy
+                .user_data
+                .as_mut()
+                .expect("user_data is pinned")
+                .push(0);
+            assert_eq!(
+                att.check_policy(&policy).unwrap_err(),
+                NitroPolicyError::Mismatch
+            );
+
+            // Expecting empty user_data must not match a document that carries some.
+            let mut policy = policy_of(&att);
+            policy.user_data = Some(Vec::new());
+            assert_eq!(
+                att.check_policy(&policy).unwrap_err(),
+                NitroPolicyError::Mismatch
+            );
+        }
+
+        #[test]
+        fn reject_unpinned_pcr0() {
+            let data = load_file("assets/tests/nitro/attestation_doc.bin");
+            let att = parse_attestation(&data).unwrap();
+            let mut policy = policy_of(&att);
+            policy.pcrs[0] = None;
+            assert_eq!(
+                att.check_policy(&policy).unwrap_err(),
+                NitroPolicyError::MissingPcr0
+            );
+        }
+
+        #[test]
+        fn check_runtime_pcrs() {
+            let data = load_file("assets/tests/nitro/attestation_doc.bin");
+            let mut att = parse_attestation(&data).unwrap();
+            let mut policy = policy_of(&att);
+            policy.pcrs[31] = Some([0x1f; NITRO_PCR_SIZE]);
+            assert_eq!(
+                att.check_policy(&policy).unwrap_err(),
+                NitroPolicyError::Mismatch
+            );
+
+            att.pcrs.insert(31, alloc::vec![0x1f; NITRO_PCR_SIZE]);
+            assert_ok!(att.check_policy(&policy));
+
+            policy.pcrs[31].as_mut().expect("pcr31 is pinned")[0] ^= 1;
+            assert_eq!(
+                att.check_policy(&policy).unwrap_err(),
+                NitroPolicyError::Mismatch
+            );
+        }
+
+        #[test]
+        fn reject_pinned_pcr_missing_from_document() {
+            let data = load_file("assets/tests/nitro/attestation_doc.bin");
+            let mut att = parse_attestation(&data).unwrap();
+            let policy = policy_of(&att);
+            att.pcrs.remove(&3);
+            assert_eq!(
+                att.check_policy(&policy).unwrap_err(),
+                NitroPolicyError::Mismatch
+            );
+        }
+    }
+
     mod verification_errors {
         use super::*;
 
@@ -434,6 +597,21 @@ mod should {
             assert!(matches!(
                 result,
                 Err(NitroVerificationError::UnsupportedDigest)
+            ));
+        }
+
+        #[test]
+        fn verify_debug_mode_fails() {
+            let data = load_file("assets/tests/nitro/attestation_doc.bin");
+            let mut att = parse_attestation(&data).unwrap();
+            att.pcrs
+                .insert(0, alloc::vec![0; crate::nitro::NITRO_PCR_SIZE]);
+
+            let now = att.timestamp / 1000;
+            let result = att.verify(None, now);
+            assert!(matches!(
+                result,
+                Err(NitroVerificationError::DebugModeEnabled)
             ));
         }
 
